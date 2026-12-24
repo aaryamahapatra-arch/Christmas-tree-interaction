@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Letter Christmas tree</title>
+<meta name="claude:search" content="A Christmas tree made of random letters on a solid color background. The tree grows and rotates into place, and letters react when you hover over them. Add string lights and round ornaments made of 0s and 1s, and change the colour, from the bar at the bottom.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b3121f">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<canvas id="stage" role="img" aria-label="A Christmas tree made of random letters"></canvas>
+
+<div id="hint"><span class="d">Hover over the tree</span><span class="m">Touch the tree</span></div>
+
+<nav id="controls" aria-label="Decorate the tree">
+  <button type="button" class="txt" id="btnLights" aria-pressed="false" title="String lights (L)">Lights</button>
+  <button type="button" class="txt" id="btnColour" title="Change colour (C)"><span class="dot" aria-hidden="true"></span>Colour</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button type="button" class="txt" id="btnReplay" title="Replay the intro (R)">Replay</button>
+</nav>
+
+<script src="js/utils.js"></script>
+<script src="js/config.js"></script>
+<script src="js/scene.js"></script>
+<script src="js/render.js"></script>
+<script src="js/interaction.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
