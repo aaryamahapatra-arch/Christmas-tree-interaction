@@ -6,7 +6,100 @@
 <meta name="claude:search" content="A Christmas tree made of random letters on a solid color background. The tree grows and rotates into place, and letters react when you hover over them. Add string lights and round ornaments made of 0s and 1s, and change the colour, from the bar at the bottom.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#b3121f">
-<link rel="stylesheet" href="css/style.css">
+<style>
+/* Single visual world: dark, atmospheric. The canvas paints the real background. */
+:root {
+  --bg: #b3121f;
+  --ui: #fff1dc;       /* set from the active theme (solid colors only) */
+  --ui-dim: #d9505b;
+  --font: "JetBrains Mono", "SF Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  color-scheme: dark;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+#controls {
+  position: fixed;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 6px 4px;
+  z-index: 3;
+  font: 500 11px/1 var(--font);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--ui);
+  opacity: 1;
+  transition: opacity 0.7s ease;
+  white-space: nowrap;
+}
+body.idle #controls { opacity: 0.35; }
+body.idle #controls:hover, #controls:focus-within { opacity: 1; }
+
+#controls button.txt[aria-pressed="true"] { text-decoration: underline; text-underline-offset: 4px; }
+#controls .dot {
+  display: inline-block; width: 9px; height: 9px; margin-right: 7px; border-radius: 50%;
+  border: 2px solid var(--ui); box-sizing: content-box; vertical-align: -2px;
+}
+.sep { width: 2px; height: 14px; background: var(--ui-dim); }
+
+#controls button.txt {
+  font: inherit; letter-spacing: inherit; text-transform: inherit;
+  color: inherit; background: none; border: 0; padding: 6px 2px; cursor: pointer;
+}
+#controls button.txt:hover { text-decoration: underline; text-underline-offset: 4px; }
+button:focus-visible { outline: 2px solid var(--ui); outline-offset: 3px; border-radius: 4px; }
+
+#hint {
+  position: fixed;
+  left: 50%;
+  bottom: calc(max(16px, env(safe-area-inset-bottom)) + 38px);
+  transform: translateX(-50%);
+  font: 500 10px/1.4 var(--font);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--ui);
+  text-align: center;
+  pointer-events: none;
+  transition: opacity 1.2s ease;
+  white-space: nowrap;
+}
+body.hint-off #hint { opacity: 0; }
+#hint .m { display: none; }
+
+@media (max-width: 480px) {
+  #controls { gap: 12px; font-size: 10px; }
+  #hint { font-size: 9px; letter-spacing: 0.12em; }
+  #hint .d { display: none; }
+  #hint .m { display: inline; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+</style>
 </head>
 <body>
 <canvas id="stage" role="img" aria-label="A Christmas tree made of random letters"></canvas>
@@ -20,11 +113,1315 @@
   <button type="button" class="txt" id="btnReplay" title="Replay the intro (R)">Replay</button>
 </nav>
 
-<script src="js/utils.js"></script>
-<script src="js/config.js"></script>
-<script src="js/scene.js"></script>
-<script src="js/render.js"></script>
-<script src="js/interaction.js"></script>
-<script src="js/main.js"></script>
+<script>
+/* Small helpers: color math, seeded random, value noise, spatial grid. */
+(function () {
+  'use strict';
+  const X = (window.XMAS = window.XMAS || {});
+  const U = (X.utils = {});
+
+  // Palette roles, in atlas order. Theme palettes must provide every key.
+  U.ROLES = ['hi', 'mid', 'lo', 'hotA', 'hotB'];
+  U.ROLE = {};
+  U.ROLES.forEach((r, i) => (U.ROLE[r] = i));
+
+  U.clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  U.lerp = (a, b, t) => a + (b - a) * t;
+  U.smooth = (t) => {
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    return t * t * (3 - 2 * t);
+  };
+  U.rand = (a, b) => a + Math.random() * (b - a);
+  U.pick = (arr) => arr[(Math.random() * arr.length) | 0];
+
+  U.hexToRgb = (hex) => {
+    hex = hex.replace('#', '');
+    if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+    const n = parseInt(hex, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  U.rgbToHex = (c) =>
+    '#' + c.map((v) => Math.round(U.clamp(v, 0, 255)).toString(16).padStart(2, '0')).join('');
+  U.mixRgb = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  U.rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a === undefined ? 1 : a})`;
+
+  // Seeded RNG (mulberry32)
+  U.mulberry32 = (seed) => {
+    let a = seed | 0;
+    return function () {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  // Cheap hash 0..1
+  U.hash = (n) => {
+    const s = Math.sin(n * 12.9898) * 43758.5453;
+    return s - Math.floor(s);
+  };
+
+  // Seeded 2D value noise, returns -1..1
+  U.makeNoise = (rng) => {
+    const vals = new Float32Array(256);
+    const perm = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      vals[i] = rng() * 2 - 1;
+      perm[i] = i;
+    }
+    for (let i = 255; i > 0; i--) {
+      const j = (rng() * (i + 1)) | 0;
+      const t = perm[i];
+      perm[i] = perm[j];
+      perm[j] = t;
+    }
+    const lat = (ix, iy) => vals[perm[(perm[ix & 255] + (iy & 255)) & 255]];
+    return (x, y) => {
+      const ix = Math.floor(x), iy = Math.floor(y);
+      let fx = x - ix, fy = y - iy;
+      fx = fx * fx * (3 - 2 * fx);
+      fy = fy * fy * (3 - 2 * fy);
+      const a = lat(ix, iy), b = lat(ix + 1, iy), c = lat(ix, iy + 1), d = lat(ix + 1, iy + 1);
+      return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+    };
+  };
+
+  // Uniform grid over items that have .x/.y. Rebuilt every frame.
+  U.SpatialGrid = class {
+    constructor(w, h, cs) {
+      this.cs = cs;
+      this.cols = Math.ceil(w / cs) + 1;
+      this.rows = Math.ceil(h / cs) + 1;
+      this.head = new Int32Array(this.cols * this.rows);
+      this.next = new Int32Array(0);
+    }
+    rebuild(items) {
+      if (this.next.length < items.length) this.next = new Int32Array(items.length);
+      const { cs, cols, rows, head, next } = this;
+      head.fill(-1);
+      for (let i = 0; i < items.length; i++) {
+        const g = items[i];
+        let cx = (g.x / cs) | 0, cy = (g.y / cs) | 0;
+        cx = cx < 0 ? 0 : cx >= cols ? cols - 1 : cx;
+        cy = cy < 0 ? 0 : cy >= rows ? rows - 1 : cy;
+        const k = cy * cols + cx;
+        next[i] = head[k];
+        head[k] = i;
+      }
+    }
+    query(x, y, r, out) {
+      out.length = 0;
+      const { cs, cols, rows, head, next } = this;
+      const x0 = Math.max(0, Math.floor((x - r) / cs)), x1 = Math.min(cols - 1, Math.floor((x + r) / cs));
+      const y0 = Math.max(0, Math.floor((y - r) / cs)), y1 = Math.min(rows - 1, Math.floor((y + r) / cs));
+      for (let cy = y0; cy <= y1; cy++)
+        for (let cx = x0; cx <= x1; cx++)
+          for (let i = head[cy * cols + cx]; i !== -1; i = next[i]) out.push(i);
+      return out;
+    }
+  };
+})();
+
+</script>
+<script>
+/* ==========================================================================
+   CONFIG
+   `defaults` are the values everything starts from. Edit them here.
+   The rest are fixed building blocks: fonts, layout, hover physics.
+
+   The picture is a strict letter grid: every letter sits in an equal-sized
+   cell, snapped to whole device pixels. Colors are flat and opaque.
+   ========================================================================== */
+(function () {
+  'use strict';
+  const X = (window.XMAS = window.XMAS || {});
+
+  X.CONFIG = {
+    // ---- the look and the intro -------------------------------------------
+    defaults: {
+      letters: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',      // the tree is made of random picks from these
+      colors: { bg: '#b3121f', hi: '#fff1dc', mid: '#f2a99a', lo: '#d9505b', hot: '#ffc83a' },
+      tree: {
+        rows: 58,              // height in rows of letters (more rows = smaller letters)
+        width: 1.08,           // body width / height
+        tiers: 5,              // number of stepped branch layers (1 = plain cone)
+        tierStep: 0.32,        // how far each layer steps in (0 = smooth cone)
+        tip: 0.04,             // width of the top, relative to the base
+        light: 0.46,           // share of light letters (the rest is split mid / dark)
+        trunk: true,
+        trunkRows: 4,
+        trunkCols: 7,
+      },
+      type: {
+        font: 'mono',          // key from `fonts`
+        weight: 600,
+        size: 0.92,            // letter size relative to its cell
+        aspect: 0.6,           // cell width / cell height (spacing between letters)
+      },
+      anim: {
+        duration: 3.6,         // seconds for the tree to grow and rotate into place
+        turns: 1.5,            // how many full turns it makes while settling
+        grow: 'bottom',        // 'bottom' | 'top' | 'all'
+        hover: true,           // letters react to the cursor
+        hoverRadius: 26,       // px (a little bigger than the cursor)
+      },
+    },
+
+    fonts: {
+      mono:    { label: 'Monospace',  family: '"JetBrains Mono","SF Mono","Cascadia Mono",ui-monospace,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace' },
+      courier: { label: 'Typewriter', family: '"Courier New",Courier,"Liberation Mono",monospace' },
+      sans:    { label: 'Sans',       family: '"Helvetica Neue",Helvetica,Arial,"Liberation Sans",sans-serif' },
+      serif:   { label: 'Serif',      family: 'Georgia,"Times New Roman","Liberation Serif",serif' },
+    },
+
+    presets: {
+      redGold:    { label: 'Red',    colors: { bg: '#b3121f', hi: '#fff1dc', mid: '#f2a99a', lo: '#d9505b', hot: '#ffc83a' } },
+      purpleGold: { label: 'Purple', colors: { bg: '#3b1a8c', hi: '#f1eaff', mid: '#b9a3ff', lo: '#7c5ee0', hot: '#ffc83a' } },
+      pinkYellow: { label: 'Pink',   colors: { bg: '#d1246e', hi: '#ffe6f2', mid: '#ffa6d2', lo: '#ee5fa4', hot: '#fff04a' } },
+      greenGold:  { label: 'Green',  colors: { bg: '#0f5a3a', hi: '#f4ffe9', mid: '#9fd9a8', lo: '#3e9b66', hot: '#ffd24a' } },
+    },
+
+    // ---- the star on top: a small star made of 0s and 1s ('#' = a cell of the star) ----
+    star: {
+      pattern: [
+        '      #      ',
+        '     ###     ',
+        '    #####    ',
+        '#############',
+        ' ########### ',
+        '   #######   ',
+        '   #######   ',
+        '  ###   ###  ',
+        ' ###     ### ',
+      ],
+    },
+
+    // ---- hovering shakes the tree and shakes stars loose ------------------
+    shake: {
+      // rustle: the rows of branches near the cursor sway sideways and ring out, like branches in a breeze
+      influence: 5,            // how many rows around the cursor sway
+      freqMin: 1.8, freqMax: 3.3,   // how fast the branches sway (Hz); every row is a little different
+      damping: 4.5,            // how quickly the swaying dies away
+      neighbour: 70,           // how strongly a row drags the rows next to it (makes it travel like a wave)
+      gust: 14000,             // random wind while the cursor rests on the tree
+      sweep: 1.3,              // how strongly moving the cursor pushes the branches
+      maxOffset: 1.5,          // furthest a branch tip may swing (in letter widths)
+      // stars that come loose
+      starsPerSecond: 9,
+      maxStars: 24,
+      starSize: 1.1,           // relative size of the little stars
+      gravity: 330,            // px/s^2 pulling them down once they are out
+      spawnRadius: 70,         // stars come out of the letters this close to the cursor (px)
+    },
+
+    // ---- things the visitor can add ---------------------------------------
+    ornament: {
+      radius: 3.4,             // in rows of letters; every ornament is the same round size
+      pitch: 0.7,             // sideways spacing of its small characters, as a fraction of a letter cell (smaller = tighter)
+      rowPitch: 0.8,          // row spacing of its small characters, as a fraction of a letter row
+      digitScale: 0.64,        // its characters are this fraction of the letter size
+      gap: 0.4,                // clear space around it where tree letters are left out (rows)
+      hanger: 2.0,             // length of the thin line it hangs from (rows)
+    },
+    lights: {
+      bulbSpacing: 2.0,        // distance between bulbs along the wire, in rows
+      bulbRadius: 0.42,        // in rows
+      follow: 14,              // how tightly the end of the strand follows the cursor (higher = tighter)
+      minStep: 0.3,            // the cursor must move this far (rows) before more wire is laid
+      maxLength: 170,          // longest strand in rows; the oldest end fades away as new wire is laid
+    },
+
+    // ---- layout ---------------------------------------------------------
+    layout: {
+      padTop: 0.05,            // fraction of screen height kept empty above the tree
+      bottomReservePx: 64,     // space kept free for the controls at the bottom
+      maxWidthFrac: 0.92,      // tree never wider than this fraction of the screen
+      mobileBreakpoint: 700,
+    },
+
+    // ---- hover behaviour -------------------------------------------------
+    cursor: {
+      push: 0.9,               // how hard letters are pushed away
+      drag: 0.16,              // how much pointer velocity is passed to letters
+      recolorFade: 1.6,        // higher = shorter flash
+      scramble: 0.06,          // chance a hovered letter changes to another letter
+      spring: 0.07,            // pull back to the grid cell
+      damping: 0.82,
+    },
+
+    performance: { dprMax: 2 },
+    ui: { hintSeconds: 8, idleSeconds: 3.5 },
+  };
+})();
+
+</script>
+<script>
+/* Scene: builds the tree as a grid of random letters, plays the grow-and-rotate intro,
+   holds the things a visitor adds (string lights, round ornaments made of 0s and 1s),
+   and simulates the hover (letters spring back to their exact cell afterwards).
+   Every letter's home position comes from exactly one place: its (row, column) cell. */
+(function () {
+  'use strict';
+  const X = window.XMAS, U = X.utils, ROLE = U.ROLE;
+  const TAU = Math.PI * 2;
+
+  class Glyph {
+    constructor(ch, tone, x, y) {
+      this.ch = ch; this.ch0 = ch; this.tone = tone; this.col = tone; this.col0 = tone;
+      this.hotCol = ROLE.hotA;
+      this.hx = x; this.hy = y;      // home: the exact grid cell center
+      this.x = x; this.y = y;        // current position (differs while growing or disturbed)
+      this.vx = 0; this.vy = 0;
+      this.hot = 0;
+      this.s = 1;                    // scale (only differs from 1 while growing or popping in)
+      this.back = false;             // on the far side of the tree while rotating
+      this.done = true;              // finished the intro and sits in its cell
+      this.alpha = 0; this.rho = 0;  // angle and radius on the cone (for the intro)
+      this.frac = 0;                 // 0..1 when this letter starts growing
+      this.delay = -1; this.dur = 1;
+      this.row = 0; this.c = 0; this.mi = -1;
+      this.hidden = false;           // covered by an ornament
+      this.pop = false;              // ornament letter: pops in instead of growing
+      this.drag = false;             // being dragged with its ornament
+    }
+  }
+
+  const easeOutBack = (p) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); };
+
+  class Scene {
+    constructor(C) {
+      this.C = C;
+      this.glyphs = []; this.chars = [];
+      this.layout = null; this.S = null;
+      this.time = 0; this.pending = 0; this.theta = 0; this.stagger = 0;
+      this.grid = null; this._q = [];
+      // what the visitor adds (kept when the window is resized)
+      this.orn = []; this.ornData = [];
+      this.lightsOn = false; this.lightsAmt = 0; this.lightSegs = []; this.lightFollow = null; this.ghost = null;
+      // hovering shakes the tree and shakes stars loose
+      this.shake = { amp: 0, t: 0, acc: 0, x: 0, y: 0 }; this.stars = [];
+    }
+
+    /* ---------- build ---------- */
+    build(W, H, seed, S, opts) {
+      opts = opts || {};
+      const C = this.C, LC = C.layout, TR = S.tree;
+      const rng = U.mulberry32(seed), noise = U.makeNoise(rng);
+      const intro = !!opts.intro, dpr = opts.dpr || 1;
+      this.S = S;
+      const mobile = W < LC.mobileBreakpoint;
+
+      // the letters the tree is made of (plus the 0 and 1 of the ornaments)
+      const set = [...new Set([...(S.letters || '')].filter((c) => c.trim()))];
+      this.chars = set.length ? set : [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+      const nChars = this.chars.length;
+      this.nChars = nChars;
+      for (const d of '01') if (!this.chars.includes(d)) this.chars.push(d);
+      this.i0 = this.chars.indexOf('0'); this.i1 = this.chars.indexOf('1');
+      // what the ornaments are made of: small 0 1 + · o ('~x' entries are drawn smaller in the atlas)
+      this.oc = ['0', '1', '+', '\u00b7', 'o'].map((ch) => { this.chars.push('~' + ch); return this.chars.length - 1; });
+
+      /* ---- grid metrics: cell height is an even number of device pixels, cell width a whole
+         number of device pixels, so every column and row is spaced exactly the same ---- */
+      const rows = Math.max(8, Math.round(TR.rows * (mobile ? 0.72 : 1)));
+      const wth = TR.width * (mobile ? 0.86 : 1);
+      const trunkRows = TR.trunk ? TR.trunkRows : 0, tk = Math.floor(TR.trunkCols / 2);
+      const starPat = C.star.pattern, B0 = starPat.length + 1;          // the star sits above the tree, with one row between
+      const totalRows = B0 + rows + trunkRows + 1;
+      const availH = H - H * LC.padTop - LC.bottomReservePx;
+      const aspect = S.type.aspect;
+      const cols0 = (rows * wth) / aspect;
+      const ch0 = Math.min(availH / totalRows, (W * LC.maxWidthFrac) / (cols0 * aspect));
+      let chd = Math.max(8, Math.floor(ch0 * dpr));
+      chd -= chd % 2;
+      const cwd = Math.max(4, Math.round(chd * aspect));
+      const cellH = chd / dpr, cellW = cwd / dpr;
+      const halfCols = Math.max(3, Math.floor((cols0 - 1) / 2));
+      const cx = Math.round((W * dpr) / 2) / dpr;
+      const top0 = Math.round((H * LC.padTop + (availH - totalRows * cellH) / 2) * dpr) / dpr;
+      const totalH = totalRows * cellH;
+      const C0 = halfCols + 3, NC = C0 * 2 + 1;                    // grid used to cut text out under the lights
+      this.layout = { W, H, dpr, cx, cellW, cellH, ornW: Math.max(3, Math.round(cwd * this.C.ornament.pitch)) / dpr, ornH: Math.max(4, Math.round(chd * this.C.ornament.rowPitch)) / dpr, top0, rows, totalRows, halfCols, trunkRows, B0, mask: { C0, NC } };
+
+      const px = (c) => cx + c * cellW;
+      const py = (r) => top0 + (r + 0.5) * cellH;
+      this.px = px; this.py = py;
+      {   // one swaying 'branch' per row of the picture
+        const NR = totalRows, R = { x: new Float32Array(NR), v: new Float32Array(NR), k: new Float32Array(NR), half: new Float32Array(NR), w: new Float32Array(NR), on: false };
+        const SC = this.C.shake, rr = U.mulberry32(seed + 77);
+        for (let r = 0; r < NR; r++) {
+          const f = SC.freqMin + (SC.freqMax - SC.freqMin) * rr();
+          R.k[r] = (TAU * f) * (TAU * f);
+        }
+        this._rustInit = R;
+      }
+      const h3 = (a, b, k) => U.hash(a * 37.61 + b * 66.82 + (k % 997) * 1442 + 12345);
+      const key = (r, c) => r * 1024 + (c + 512);
+      this.key = key;
+
+      /* ---- silhouette: symmetric half-width for every body row ---- */
+      const tiers = Math.max(1, Math.round(TR.tiers)), ins = TR.tierStep, topW = TR.tip;
+      const ext = [];
+      for (let r = 0; r < rows; r++) {
+        const t = (r + 0.5) / rows;
+        const tf = t * tiers, ti = Math.min(tiers - 1, Math.floor(tf)), u = tf - ti;
+        const half = halfCols * (topW + (1 - topW) * (t * (1 - ins) + ins * u));
+        ext.push({ k: Math.max(0, Math.round(half)), ti });
+      }
+      this.ext = ext;
+      {
+        const R = this._rustInit;
+        for (let r = 0; r < rows; r++) { R.half[B0 + r] = ext[r].k * cellW; R.w[B0 + r] = 1; }
+        for (let r = 0; r < trunkRows; r++) { R.half[B0 + rows + r] = tk * cellW; R.w[B0 + rows + r] = 0.12; }
+        for (let r = 0; r < B0; r++) R.w[r] = 0.25;            // the star
+        this.rust = R;
+      }
+
+      /* ---- letters ---- */
+      const hi = TR.light, mid = hi + (1 - hi) * 0.5;
+      const list = [], cells = new Map();
+      const add = (row, c, tone, k) => {
+        const ch = (rng() * nChars) | 0;
+        const g = new Glyph(ch, tone, px(c), py(row));
+        g.rho = k * cellW;
+        g.alpha = k > 0 ? Math.asin(U.clamp(c / k, -1, 1)) : 0;
+        g.frac = U.clamp((row + 0.5) / (rows + trunkRows + 1), 0, 1) + (h3(c, row, seed) - 0.5) * 0.05;
+        g.row = row; g.c = c;
+        g.mi = row * NC + (c + C0);
+        list.push(g); cells.set(key(row, c), g);
+      };
+      for (let r = 0; r < rows; r++) {
+        const e = ext[r];
+        const tierBottom = r === rows - 1 || ext[r + 1].ti !== e.ti;
+        for (let c = -e.k; c <= e.k; c++) {
+          let tone;
+          if (Math.abs(c) === e.k || tierBottom || r === 0) tone = 0;       // outline and layer bottoms are the lightest
+          else {
+            const v = noise(c * 0.33 + 5, r * 0.33 + 5) * 0.5 + 0.5 + (h3(c, r, seed + 7) - 0.5) * 0.35;
+            tone = v < hi ? 0 : v < mid ? 1 : 2;
+          }
+          add(B0 + r, c, tone, e.k);
+        }
+      }
+      for (let r = 0; r < trunkRows; r++) for (let c = -tk; c <= tk; c++) add(B0 + rows + r, c, 1, tk);
+
+      // the star: 0s and 1s, in the accent color; it pops in once the tree has grown
+      this.starGlyphs = [];
+      starPat.forEach((line, r) => {
+        const start = -Math.floor(line.length / 2);
+        for (let i = 0; i < line.length; i++) {
+          if (line[i] === ' ') continue;
+          const g = new Glyph(rng() < 0.5 ? this.i0 : this.i1, ROLE.hotA, px(start + i), py(r));
+          g.hotCol = ROLE.hi; g.pop = true; g.row = r; g.c = start + i;
+          this.starGlyphs.push(g); list.push(g);
+        }
+      });
+
+      this.treeGlyphs = list.slice(0, list.length - this.starGlyphs.length);
+      this.cells = cells;
+      this.glyphs = list;
+      this.grid = new U.SpatialGrid(W, H, 32);
+      this.time = 0;
+
+      // bring back what the visitor added (the grid may have changed size)
+      this.orn = [];
+      const keep = this.ornData; this.ornData = [];
+      for (const d of keep) this._placeOrnament(d.r, d.c, d.pat, false);
+      this._refreshHidden();
+      this._schedule(intro, 0.1);
+    }
+
+    // Decide when each letter starts growing. Without an intro everything is already in place.
+    _schedule(intro, base) {
+      const A = this.S.anim;
+      const dur = Math.max(0.5, A.duration * 0.55);
+      this.stagger = Math.max(0, A.duration - dur);
+      this.theta = A.turns * TAU;
+      this.pending = 0;
+      const treeEnd = base + A.duration;
+      let oi = 0;
+      for (const g of this.glyphs) {
+        g.ch = g.ch0; g.col = g.col0; g.hot = 0; g.vx = 0; g.vy = 0; g.s = 1; g.back = false;
+        g.x = g.hx; g.y = g.hy; g.drag = false;
+        if (!intro) { g.done = true; g.delay = -1; continue; }
+        g.done = false;
+        if (g.pop) { g.dur = 0.4; g.delay = treeEnd + 0.1 + (oi++ % 40) * 0.004; }
+        else {
+          const f = A.grow === 'top' ? g.frac : A.grow === 'all' ? 0 : 1 - g.frac;
+          g.dur = dur; g.delay = base + U.clamp(f, 0, 1) * this.stagger;
+        }
+        this.pending++;
+      }
+    }
+
+    // Replay the grow-and-rotate intro (Replay button).
+    reset() {
+      // Replay: the lights drawn so far ride along on the letters as the tree turns and grows back, and melt away as
+      // each letter lands, so a fresh tree without lights appears
+      this.ghost = this.lightSegs.length && this.lightsAmt > 0 ? { segs: this.lightSegs } : null;
+      this.lightSegs = []; this.lightFollow = null;
+      this.shake.amp = 0; this.stars.length = 0; if (this.rust) { this.rust.x.fill(0); this.rust.v.fill(0); this.rust.on = false; } this._schedule(true, this.time + 0.05);
+    }
+    // sideways sway (px) of whatever sits at (x, picture-row): branch tips swing more than the middle of a row
+    rx(row, x) {
+      const R = this.rust;
+      if (!R.on || row < 0 || row >= R.x.length) return 0;
+      const h = R.half[row], d = Math.abs(x - this.layout.cx);
+      return R.x[row] * R.w[row] * (0.3 + 0.7 * (h > 0 ? Math.min(1, d / h) : 0.5));
+    }
+    rowOf(y) { return Math.floor((y - this.layout.top0) / this.layout.cellH); }
+
+    /* ---------- ornaments: one round shape made of 0s and 1s ---------- */
+    // the ornament's 0s and 1s sit on a finer sideways pitch than the tree's letters (tighter spacing)
+    _footprint() {
+      const L = this.layout, R = this.C.ornament.radius, cells = [];
+      const nr = Math.ceil((R * L.cellH) / L.ornH), nc = Math.ceil((R * L.cellH) / L.ornW);
+      for (let dr = -nr; dr <= nr; dr++)
+        for (let dc = -nc; dc <= nc; dc++)
+          if (Math.hypot(dc * L.ornW, dr * L.ornH) <= R * L.cellH) cells.push([dr, dc]);
+      return cells;
+    }
+    // radius of the border ring, in pixels
+    ringR() { return (this.C.ornament.radius + this.C.ornament.gap) * this.layout.cellH; }
+    // can an ornament centered on grid cell (row, c) hang here? (its ring fully inside the tree, not touching another)
+    _ornamentFits(row, c, ignore) {
+      const L = this.layout, Rb = this.ringR();
+      for (let k = 0; k < 24; k++) {
+        const a = (k / 24) * Math.PI * 2;
+        const rr = row + Math.round((Rb * Math.sin(a)) / L.cellH), cc = c + (Rb * Math.cos(a)) / L.cellW;
+        const r = rr - L.B0;
+        if (r < 1 || r >= L.rows - 1 || Math.abs(cc) > this.ext[r].k - 0.5) return false;
+      }
+      { // the top of the hanger must be on the tree too
+        const r = row - L.B0 - Math.ceil((Rb / L.cellH) + this.C.ornament.hanger);
+        if (r < 1) return false;
+      }
+      const R2 = 2 * Rb + (0.3 + this.C.ornament.hanger) * L.cellH;
+      for (const o of this.orn) {
+        if (o === ignore) continue;
+        if (Math.hypot((o.c - c) * L.cellW, (o.r - row) * L.cellH) < R2) return false;
+      }
+      return true;
+    }
+    // which character goes where: a cluster of + 'stars' in the upper left (the shine), dots around the rim, 0s, 1s and rings between
+    _ornCode(dr, dc) {
+      const L = this.layout, R = this.C.ornament.radius * L.cellH;
+      const x = dc * L.ornW, y = dr * L.ornH, d = Math.hypot(x, y) / R, u = (-x - y) / (R * 1.414);
+      const t = Math.random();
+      if (u > 0.3 && d < 0.85) return t < 0.55 ? 2 : t < 0.8 ? 0 : t < 0.9 ? 1 : 3;
+      if (d > 0.82) return t < 0.4 ? 3 : t < 0.65 ? 4 : t < 0.88 ? 0 : 1;
+      return t < 0.38 ? 0 : t < 0.52 ? 1 : t < 0.78 ? 4 : t < 0.9 ? 3 : 2;
+    }
+    _placeOrnament(row, c, pat, animate) {
+      if (!this._ornamentFits(row, c)) return null;
+      const fp = this._footprint(), L = this.layout;
+      pat = pat && pat.length === fp.length ? pat : fp.map(([dr, dc]) => this._ornCode(dr, dc));
+      const o = { r: row, c, pat, glyphs: [] };
+      fp.forEach(([dr, dc], i) => {
+        const g = new Glyph(this.oc[pat[i]], ROLE.hi, this.px(c) + dc * L.ornW, this.py(row) + dr * L.ornH);
+        g.hotCol = ROLE.hotA; g.dr = dr; g.dc = dc; g.mi = -1;
+        g.pop = true;
+        if (animate) { g.done = false; g.delay = this.time; g.dur = 0.4; g.s = 0.01; this.pending++; }
+        o.glyphs.push(g); this.glyphs.push(g);
+      });
+      this.orn.push(o);
+      this.ornData = this.orn.map((q) => ({ r: q.r, c: q.c, pat: q.pat }));
+      return o;
+    }
+    addOrnament() {
+      const L = this.layout, tries = 600;
+      for (let i = 0; i < tries; i++) {
+        const row = L.B0 + 2 + ((Math.random() * (L.rows - 5)) | 0);
+        const k = this.ext[row - L.B0].k;
+        const c = Math.round(U.lerp(-k, k, Math.random()));
+        const o = this._placeOrnament(row, c, null, true);
+        if (o) { this._refreshHidden(); return true; }
+      }
+      return false;       // no room left
+    }
+    removeOrnament(o) {
+      const i = this.orn.indexOf(o);
+      if (i < 0) return;
+      this.orn.splice(i, 1);
+      const set = new Set(o.glyphs);
+      for (const g of o.glyphs) if (!g.done) this.pending--;
+      this.glyphs = this.glyphs.filter((g) => !set.has(g));
+      this.ornData = this.orn.map((q) => ({ r: q.r, c: q.c, pat: q.pat }));
+      this._refreshHidden();
+    }
+    // tree letters under an ornament are hidden
+    _refreshHidden() {
+      const L = this.layout, Rb = this.ringR();
+      for (const g of this.treeGlyphs) g.hidden = false;
+      const nr = Math.ceil(Rb / L.cellH) + 1, nc = Math.ceil(Rb / L.cellW) + 1;
+      for (const o of this.orn) {
+        if (o.dragging) continue;
+        for (let dr = -nr; dr <= nr; dr++) for (let dc = -nc; dc <= nc; dc++) {
+          if (Math.hypot(dc * L.cellW, dr * L.cellH) > Rb) continue;
+          const t = this.cells.get(this.key(o.r + dr, o.c + dc));
+          if (t) t.hidden = true;
+        }
+      }
+    }
+    hitOrnament(x, y) {
+      const L = this.layout, R = this.ringR() + 3;
+      for (let i = this.orn.length - 1; i >= 0; i--) {
+        const o = this.orn[i];
+        if (Math.hypot(x - this.px(o.c), y - this.py(o.r)) <= R) return o;
+      }
+      return null;
+    }
+    beginDrag(o, x, y) {
+      o.dragging = true;
+      o.grab = { x: x - this.px(o.c), y: y - this.py(o.r) };
+      for (const g of o.glyphs) { g.drag = true; g.vx = g.vy = 0; }
+      this.orn.splice(this.orn.indexOf(o), 1); this.orn.push(o);       // on top
+      this._refreshHidden();
+    }
+    dragTo(o, x, y) {
+      const sx = x - o.grab.x - this.px(o.c), sy = y - o.grab.y - this.py(o.r);
+      for (const g of o.glyphs) { g.x = g.hx + sx; g.y = g.hy + sy; g.vx = g.vy = 0; }
+    }
+    // let go: snap to the nearest grid cell where it fits (or go back to where it was)
+    drop(o, x, y) {
+      const L = this.layout;
+      const tx = x - o.grab.x, ty = y - o.grab.y;
+      const r0 = Math.round((ty - L.top0) / L.cellH - 0.5), c0 = Math.round((tx - L.cx) / L.cellW);
+      let best = null, bd = 1e9;
+      for (let dr = -4; dr <= 4; dr++) for (let dc = -8; dc <= 8; dc++) {
+        const r = r0 + dr, c = c0 + dc;
+        const d = Math.hypot(dc * L.cellW, dr * L.cellH);
+        if (d < bd && this._ornamentFits(r, c, o)) { bd = d; best = [r, c]; }
+      }
+      if (best) { o.r = best[0]; o.c = best[1]; }
+      o.dragging = false;
+      for (const g of o.glyphs) {
+        g.drag = false;
+        g.hx = this.px(o.c) + g.dc * L.ornW; g.hy = this.py(o.r) + g.dr * L.ornH;
+      }
+      this.ornData = this.orn.map((q) => ({ r: q.r, c: q.c, pat: q.pat }));
+      this._refreshHidden();
+    }
+
+    /* ---------- string lights: drawn by moving the cursor over the tree ---------- */
+    setLights(on) { this.lightsOn = on; if (!on) this.lightFollow = null; }
+    // lay the next bit of wire (and bulbs) from the point the strand is following; positions are kept in units of
+    // one row of letters, relative to the tree, so they survive a resize
+    // is this point on the green of the tree (the branches, not the star, the trunk or the background)?
+    onTree(x, y) {
+      const L = this.layout, r = Math.floor((y - L.top0) / L.cellH) - L.B0;
+      if (r < 0 || r >= L.rows) return false;
+      return Math.abs(x - L.cx) <= (this.ext[r].k + 0.5) * L.cellW;
+    }
+    _lightAdd(fx, fy) {
+      const L = this.layout, LS = this.C.lights, u = (fx - L.cx) / L.cellH, v = (fy - L.top0) / L.cellH;
+      let f = this.lightFollow;
+      if (!this.onTree(fx, fy)) { f.seg = null; return; }          // lights only go on the tree: stop the strand at the edge
+      if (!f.seg) {
+        f.seg = { pts: [{ u, v, s: 0 }], bulbs: [], next: 0, k: 0 };
+        this.lightSegs.push(f.seg);
+      }
+      const seg = f.seg, last = seg.pts[seg.pts.length - 1];
+      const dist = Math.hypot(u - last.u, v - last.v);
+      if (dist < LS.minStep) return;
+      const n = Math.ceil(dist / 0.5);
+      for (let i = 1; i <= n; i++) {
+        const t = i / n, p = { u: last.u + (u - last.u) * t, v: last.v + (v - last.v) * t, s: last.s + dist * t };
+        if (!this.onTree(L.cx + p.u * L.cellH, L.top0 + p.v * L.cellH)) { f.seg = null; break; }   // never cut across a gap between branches
+        seg.pts.push(p);
+        while (seg.next <= p.s) {
+          const q = (seg.next - (p.s - dist / n)) / (dist / n), a = seg.pts[seg.pts.length - 2];
+          seg.bulbs.push({ u: U.lerp(a.u, p.u, q), v: U.lerp(a.v, p.v, q), s: seg.next, col: [ROLE.hotA, ROLE.hi, ROLE.mid][seg.k++ % 3], born: this.time });
+          seg.next += LS.bulbSpacing;
+        }
+      }
+      // keep the strand a sensible length: the oldest end fades away as new wire is laid
+      let total = 0;
+      for (const sg of this.lightSegs) total += sg.pts[sg.pts.length - 1].s - sg.pts[0].s;
+      while (total > LS.maxLength && this.lightSegs.length) {
+        const sg = this.lightSegs[0];
+        if (sg.pts.length < 3 && sg !== seg) { this.lightSegs.shift(); continue; }
+        if (sg.pts.length < 3) break;
+        total -= sg.pts[1].s - sg.pts[0].s;
+        sg.pts.shift();
+        while (sg.bulbs.length && sg.bulbs[0].s < sg.pts[0].s) sg.bulbs.shift();
+      }
+      this.lightSegs = this.lightSegs.filter((sg) => sg.pts.length > 1 || sg === seg);
+    }
+
+    /* ---------- per-frame simulation ---------- */
+    update(dt, pointer) {
+      const C = this.C, cur = C.cursor, S = this.S, L = this.layout;
+      const step = Math.min(dt * 60, 3);
+      this.time += dt;
+      const glyphs = this.glyphs, time = this.time;
+
+      if (this.ghost && this.pending === 0) this.ghost = null;
+
+      // the lights fade in and out with the Lights button
+      this.lightsAmt = U.clamp(this.lightsAmt + (this.lightsOn ? 1 : -1) * dt * 4, 0, 1);
+
+      // the intro: letters sit on a cone, grow outward from the trunk while it turns into place
+      if (this.pending > 0) {
+        const th = this.theta;
+        for (let i = 0; i < glyphs.length; i++) {
+          const g = glyphs[i];
+          if (g.done) continue;
+          const p = (time - g.delay) / g.dur;
+          if (p <= 0) continue;
+          if (p >= 1) { g.done = true; g.x = g.hx; g.y = g.hy; g.s = 1; g.back = false; this.pending--; continue; }
+          if (g.pop) { g.s = Math.max(0.01, easeOutBack(p)); g.x = g.hx; g.y = g.hy; continue; }
+          const q = 1 - p, rot = th * q * q * q;               // slows down smoothly to a stop
+          const ang = g.alpha + rot, z = Math.cos(ang);
+          const grow = U.smooth(Math.min(1, p * 1.7));
+          g.x = L.cx + g.rho * grow * Math.sin(ang);
+          g.y = g.hy + q * q * L.cellH * 3;
+          const w = Math.min(1, rot / 1.2);                     // depth cue fades out as the turn ends
+          g.s = (0.55 + 0.45 * grow) * (1 + w * (0.22 * z - 0.1));
+          g.back = w > 0 && z < -0.05;
+        }
+      }
+
+      // hover: letters near the cursor are pushed away, and the tree shakes
+      let over = false;
+      if (S.anim.hover && pointer.active && this.pending === 0) {
+        const R = (pointer.type === 'touch' ? 0.8 : 1) * S.anim.hoverRadius, R2 = R * R;
+        this.grid.rebuild(glyphs);
+        this.grid.query(pointer.x, pointer.y, R, this._q);
+        for (const i of this._q) {
+          const g = glyphs[i];
+          if (!g.done || g.drag || g.hidden) continue;
+          over = true;
+          const dx = g.x - pointer.x, dy = g.y - pointer.y, d2 = dx * dx + dy * dy;
+          if (d2 >= R2) continue;
+          const d = Math.sqrt(d2) || 0.001, f = 1 - d / R, f2 = f * f;
+          g.vx += ((dx / d) * cur.push + pointer.vx * cur.drag * 0.012) * f2 * step;
+          g.vy += ((dy / d) * cur.push + pointer.vy * cur.drag * 0.012) * f2 * step;
+          if (!g.pop && Math.random() < cur.scramble * f * step * 0.5) g.ch = (Math.random() * this.nChars) | 0;
+        }
+      }
+
+      // rustle: every row is a little spring; the cursor and a light random wind set the rows near it swaying
+      if (this.rust) {
+        const R = this.rust, SC = C.shake, n = R.x.length, maxO = SC.maxOffset * L.cellW;
+        const drive = over && !this.lightsOn && this.pending === 0 && !this.orn.some((o) => o.dragging);   // no rustle while drawing lights
+        const sub = 2, h = Math.min(dt, 0.033) / sub, sig = SC.influence * L.cellH;
+        for (let s2 = 0; s2 < sub; s2++) {
+          for (let r = 0; r < n; r++) {
+            const xm = r > 0 ? R.x[r - 1] : 0, xp = r < n - 1 ? R.x[r + 1] : 0;
+            let F = -R.k[r] * R.x[r] - SC.damping * R.v[r] + SC.neighbour * (xm + xp - 2 * R.x[r]);
+            if (drive) {
+              const dy = (this.py(r) - pointer.y) / sig, w = Math.exp(-dy * dy);
+              if (w > 0.02) F += w * ((Math.random() - 0.5) * SC.gust + pointer.vx * SC.sweep);
+            }
+            R.v[r] += F * h;
+          }
+          for (let r = 0; r < n; r++) {
+            let x = R.x[r] + R.v[r] * h;
+            if (x > maxO) { x = maxO; R.v[r] *= 0.5; } else if (x < -maxO) { x = -maxO; R.v[r] *= 0.5; }
+            R.x[r] = x;
+          }
+        }
+        let e = 0;
+        for (let r = 0; r < n; r++) e = Math.max(e, Math.abs(R.x[r]) + Math.abs(R.v[r]) * 0.03);
+        if (e < 0.02 && !drive) { R.x.fill(0); R.v.fill(0); R.on = false; } else R.on = e >= 0.02 || drive;
+      }
+
+      // string lights: while Lights is on, the strand follows the cursor over the tree and lays wire and bulbs behind it
+      if (this.lightsOn && over && this.pending === 0 && !this.orn.some((o) => o.dragging)) {
+        const LS = C.lights;
+        if (!this.lightFollow) this.lightFollow = { x: pointer.x, y: pointer.y, seg: null };
+        const f = this.lightFollow, k = 1 - Math.exp(-dt * LS.follow);
+        f.x += (pointer.x - f.x) * k; f.y += (pointer.y - f.y) * k;
+        this._lightAdd(f.x, f.y);
+      } else this.lightFollow = null;
+
+      // the shake builds up while the cursor is on the tree and dies away after it leaves; stars fly out while it shakes
+      {
+        const sh = this.shake, dragging = this.orn.some((o) => o.dragging);
+        if (over && !dragging && !this.lightsOn) { sh.amp += (1 - sh.amp) * Math.min(1, dt * 9); sh.x = pointer.x; sh.y = pointer.y; }
+        else sh.amp = Math.max(0, sh.amp - dt * 1.6);
+        if (sh.amp < 0.004) sh.amp = 0;
+        sh.t += dt;
+        const SC = C.shake;
+        if (sh.amp > 0 && this.stars.length < SC.maxStars) {
+          sh.acc += dt * SC.starsPerSecond * sh.amp;
+          if (sh.acc >= 1) {
+            this.grid.rebuild(glyphs);
+            this.grid.query(sh.x, sh.y, SC.spawnRadius, this._q);
+            const pool = this._q.filter((i) => !glyphs[i].hidden && !glyphs[i].pop && glyphs[i].done);
+            while (sh.acc >= 1 && this.stars.length < SC.maxStars) {
+              sh.acc -= 1;
+              const src = pool.length ? glyphs[pool[(Math.random() * pool.length) | 0]] : null;
+              if (!src) { sh.acc = 0; break; }
+              const side = src.x >= L.cx ? 1 : -1, out = Math.abs(src.x - L.cx) / Math.max(1, L.cellW * 20);
+              this.stars.push({
+                x: src.x, y: src.y,
+                vx: side * (30 + Math.random() * 90) * (0.5 + Math.min(1, out)) + (Math.random() - 0.5) * 50,
+                vy: -(70 + Math.random() * 150),
+                life: 0, max: 1.1 + Math.random() * 0.9,
+                size: SC.starSize * (0.7 + Math.random() * 0.8) * L.cellH * 0.55,
+                col: Math.random() < 0.7 ? ROLE.hotA : ROLE.hi,
+              });
+            }
+          }
+        }
+        for (let i = this.stars.length - 1; i >= 0; i--) {
+          const st = this.stars[i];
+          st.life += dt;
+          if (st.life >= st.max) { this.stars.splice(i, 1); continue; }
+          st.vy += SC.gravity * dt; st.vx *= Math.pow(0.55, dt);
+          st.x += st.vx * dt; st.y += st.vy * dt;
+        }
+      }
+
+      // springs: every letter is pulled back to its exact cell and snaps there when close
+      const damp = Math.pow(cur.damping, step), sp = cur.spring * step, hotDecay = dt * cur.recolorFade;
+      for (let i = 0; i < glyphs.length; i++) {
+        const g = glyphs[i];
+        if (!g.done || g.drag) continue;
+        if (g.hot > 0) g.hot = g.hot > hotDecay ? g.hot - hotDecay : 0;
+        if (g.x === g.hx && g.y === g.hy && g.vx === 0 && g.vy === 0) continue;
+        g.vx = (g.vx + (g.hx - g.x) * sp) * damp;
+        g.vy = (g.vy + (g.hy - g.y) * sp) * damp;
+        g.x += g.vx * step; g.y += g.vy * step;
+        if (Math.abs(g.hx - g.x) < 0.05 && Math.abs(g.hy - g.y) < 0.05 && Math.abs(g.vx) < 0.05 && Math.abs(g.vy) < 0.05) {
+          g.x = g.hx; g.y = g.hy; g.vx = 0; g.vy = 0;
+        }
+      }
+    }
+  }
+
+  X.Scene = Scene;
+})();
+
+</script>
+<script>
+/* Renderer: glyph atlas (one pre-rendered sprite per letter and color),
+   flat opaque drawing, color transitions. No gradients, glow or transparency. */
+(function () {
+  'use strict';
+  const X = window.XMAS, U = X.utils, ROLE = U.ROLE;
+
+  class Renderer {
+    constructor(canvas, C, S) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d', { alpha: false });
+      this.C = C; this.S = S;
+      this.chars = [];
+      this.atlas = document.createElement('canvas');
+      this.actx = this.atlas.getContext('2d');
+      this.cur = null; this.from = null; this.to = null;
+      this.themeT = 1; this.atlasDirty = true; this.atlasT = 0;
+      this.dpr = 1; this.W = 0; this.H = 0; this.cellHdev = 16;
+      this.mask = new Uint8Array(0);
+      this._bgCss = '';
+    }
+
+    /* ---------- colors ---------- */
+    _target(colors) {
+      return { bg: U.hexToRgb(colors.bg), pal: [colors.hi, colors.mid, colors.lo, colors.hot, colors.hot].map(U.hexToRgb) };
+    }
+    // animate = true fades to the new colors (presets); otherwise they change at once (color pickers)
+    setColors(colors, animate) {
+      const tgt = this._target(colors);
+      if (!this.cur || !animate) {
+        this.cur = { bg: tgt.bg.slice(), pal: tgt.pal.map((c) => c.slice()) };
+        this.to = tgt; this.themeT = 1; this.atlasDirty = true;
+      } else {
+        this.from = { bg: this.cur.bg.slice(), pal: this.cur.pal.map((c) => c.slice()) };
+        this.to = tgt; this.themeT = 0;
+      }
+    }
+    _updateTheme(dt) {
+      if (this.themeT >= 1) return;
+      this.themeT = Math.min(1, this.themeT + dt / 0.5);
+      const e = U.smooth(this.themeT);
+      this.cur.bg = U.mixRgb(this.from.bg, this.to.bg, e);
+      for (let i = 0; i < this.cur.pal.length; i++) this.cur.pal[i] = U.mixRgb(this.from.pal[i], this.to.pal[i], e);
+      this.atlasDirty = true;
+    }
+
+    /* ---------- sizing / letters ---------- */
+    setChars(chars) { this.chars = chars; this.atlasDirty = true; }
+    resize(W, H, dpr, layout) {
+      this.dpr = dpr;
+      this.W = Math.max(1, Math.round(W * dpr));
+      this.H = Math.max(1, Math.round(H * dpr));
+      this.canvas.width = this.W; this.canvas.height = this.H;
+      this.canvas.style.width = W + 'px';
+      this.canvas.style.height = H + 'px';
+      this.cellHdev = Math.round(layout.cellH * dpr);
+      this._buildAtlas();
+    }
+
+    /* ---------- glyph atlas ---------- */
+    _buildAtlas() {
+      const T = this.S.type, pal = this.cur.pal, n = this.chars.length;
+      const fontPx = Math.max(6, Math.round(this.cellHdev * T.size));
+      let S = Math.ceil(fontPx * 1.4);
+      if (S % 2) S++;
+      const perRow = 32, charRows = Math.ceil(n / perRow);
+      this.S_ = S; this.perRow = perRow; this.charRows = charRows;
+      const aw = perRow * S, ah = Math.max(1, charRows * pal.length * S);
+      if (this.atlas.width !== aw || this.atlas.height !== ah) { this.atlas.width = aw; this.atlas.height = ah; }
+      const a = this.actx;
+      a.clearRect(0, 0, aw, ah);
+      a.font = `${T.weight} ${fontPx}px ${this.C.fonts[T.font].family}`;
+      a.textAlign = 'center';
+      a.textBaseline = 'alphabetic';
+      // One shared baseline for every letter: the cap height is centered in the cell.
+      const capH = a.measureText('H').actualBoundingBoxAscent || fontPx * 0.72;
+      const base = Math.round(S / 2 + capH / 2);
+      // the ornaments' small characters ('~0' '~1' '~+' '~·' '~o'): a smaller font, each centered in its cell by its own ink box
+      const smallPx = Math.max(5, Math.round(fontPx * this.C.ornament.digitScale));
+      const smallFont = `${T.weight} ${smallPx}px ${this.C.fonts[T.font].family}`, bigFont = a.font;
+      const baseOf = {};
+      a.font = smallFont;
+      for (const ch of this.chars) {
+        if (ch.length !== 2) continue;
+        const m = a.measureText(ch[1]);
+        baseOf[ch] = Math.round(S / 2 + ((m.actualBoundingBoxAscent || smallPx * 0.72) - (m.actualBoundingBoxDescent || 0)) / 2);
+      }
+      a.font = bigFont;
+      for (let c = 0; c < pal.length; c++) {
+        a.fillStyle = U.rgbToHex(pal[c]);
+        for (let i = 0; i < n; i++) {
+          const ch = this.chars[i], small = ch.length === 2;
+          if (small) a.font = smallFont;
+          a.fillText(small ? ch[1] : ch, (i % perRow) * S + S / 2, (c * charRows + ((i / perRow) | 0)) * S + (small ? baseOf[ch] : base));
+          if (small) a.font = bigFont;
+        }
+      }
+      this.atlasDirty = false;
+      this.atlasT = performance.now();
+    }
+
+    _blit(ch, col, x, y, sc) {
+      const S = this.S_, dpr = this.dpr, pr = this.perRow;
+      const sx = (ch % pr) * S, sy = (col * this.charRows + ((ch / pr) | 0)) * S;
+      if (sc === 1) {
+        this.ctx.drawImage(this.atlas, sx, sy, S, S, Math.round(x * dpr - S * 0.5), Math.round(y * dpr - S * 0.5), S, S);
+      } else {
+        const d = Math.max(1, Math.round(S * sc));
+        this.ctx.drawImage(this.atlas, sx, sy, S, S, Math.round(x * dpr - d * 0.5), Math.round(y * dpr - d * 0.5), d, d);
+      }
+    }
+
+    // hide the letters in the cells a point on the lights touches
+    _mark(L, x, y, hw, hh) {
+      const M = L.mask, mask = this.mask;
+      const c0 = Math.round((x - L.cx) / L.cellW), r0 = Math.floor((y - L.top0) / L.cellH);
+      for (let rr = r0 - 1; rr <= r0 + 1; rr++) {
+        if (rr < 0 || rr >= L.totalRows) continue;
+        if (Math.abs(y - (L.top0 + (rr + 0.5) * L.cellH)) > hh) continue;
+        for (let c = c0 - 1; c <= c0 + 1; c++) {
+          if (Math.abs(x - (L.cx + c * L.cellW)) > hw) continue;
+          const ci = c + M.C0;
+          if (ci < 0 || ci >= M.NC) continue;
+          mask[rr * M.NC + ci] = 1;
+        }
+      }
+    }
+
+    /* ---------- one frame ---------- */
+    frame(scene, dt) {
+      this._updateTheme(dt);
+      if (this.atlasDirty && (this.themeT >= 1 || performance.now() - this.atlasT > 60)) this._buildAtlas();
+
+      const ctx = this.ctx, time = scene.time, L = scene.layout, dpr = this.dpr;
+      const bgHex = U.rgbToHex(this.cur.bg);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = bgHex;
+      ctx.fillRect(0, 0, this.W, this.H);
+      if (bgHex !== this._bgCss) { this._bgCss = bgHex; document.documentElement.style.background = bgHex; }
+
+      // rustle: rows of branches sway sideways (see Scene.rx); everything hanging on the tree moves with them
+      const RU = !!(scene.rust && scene.rust.on), rx = (x, y) => (RU ? scene.rx(scene.rowOf(y), x) : 0);
+      for (const o of scene.orn) o.dx = RU ? rx(scene.px(o.c), scene.py(o.r)) : 0;
+      const sdx = RU ? scene.rx(Math.max(0, L.B0 - 1), L.cx) : 0;
+
+      // the string lights come first: where they pass, the letters underneath are left out
+      const LT = this.C.lights, segs = scene.lightSegs, amt = scene.lightsAmt, showLights = amt > 0 && segs.length > 0;
+      const need = L.mask.NC * L.totalRows;
+      if (this.mask.length !== need) this.mask = new Uint8Array(need); else this.mask.fill(0);
+      const mask = this.mask;
+      const LX = (p) => L.cx + p.u * L.cellH, LY = (p) => L.top0 + p.v * L.cellH;
+      if (showLights) {
+        for (const sg of segs) {
+          for (const p of sg.pts) { const x = LX(p), y = LY(p); this._mark(L, x + rx(x, y), y, L.cellW * 0.6, L.cellH * 0.5); }
+          for (const b of sg.bulbs) { const x = LX(b), y = LY(b); this._mark(L, x + rx(x, y), y, L.cellW * 0.85, L.cellH * 0.75); }
+        }
+
+        // wire and bulbs: flat lines and dots
+        const pal = this.cur.pal;
+        ctx.lineWidth = Math.max(2, Math.round(L.cellH * dpr * 0.08)) * amt;
+        ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.strokeStyle = U.rgbToHex(pal[ROLE.lo]);
+        ctx.beginPath();
+        for (const sg of segs) {
+          sg.pts.forEach((p, i) => { const x = LX(p), y = LY(p), X = (x + rx(x, y)) * dpr; if (i === 0) ctx.moveTo(X, y * dpr); else ctx.lineTo(X, y * dpr); });
+        }
+        ctx.stroke();
+        const rad0 = LT.bulbRadius * L.cellH * dpr * amt;
+        for (const col of [ROLE.hotA, ROLE.hi, ROLE.mid]) {
+          let any = false;
+          for (const sg of segs) for (const b of sg.bulbs) {
+            if (b.col !== col) continue;
+            const age = Math.min(1, (time - b.born) / 0.3), rad = rad0 * (age >= 1 ? 1 : Math.max(0.05, 1 + 2.7 * Math.pow(age - 1, 3) + 1.7 * Math.pow(age - 1, 2)));
+            const x = LX(b), y = LY(b), bx = (x + rx(x, y)) * dpr;
+            if (!any) { ctx.fillStyle = U.rgbToHex(pal[col]); ctx.beginPath(); any = true; }
+            ctx.moveTo(bx + rad, y * dpr);
+            ctx.arc(bx, y * dpr, rad, 0, Math.PI * 2);
+          }
+          if (any) ctx.fill();
+        }
+      }
+
+      // a clear round patch of background behind each ornament, so no lights run through it
+      if (scene.orn.length) {
+        const R = scene.ringR() * dpr;
+        ctx.fillStyle = bgHex;
+        ctx.beginPath();
+        for (const o of scene.orn) {
+          const g0 = o.glyphs[0];
+          if (!g0 || time < g0.delay) continue;
+          const x = (scene.px(o.c) + (g0.x - g0.hx) + o.dx) * dpr, y = (scene.py(o.r) + (g0.y - g0.hy)) * dpr, rr = R * Math.max(0.01, g0.s);
+          ctx.moveTo(x + rr, y); ctx.arc(x, y, rr, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+
+      const glyphs = scene.glyphs;
+      // While the tree is rotating in, letters on the far side are drawn first (in the dark tone).
+      const passes = scene.pending > 0 ? 2 : 1;
+      for (let pass = 0; pass < passes; pass++) {
+        for (let i = 0; i < glyphs.length; i++) {
+          const g = glyphs[i];
+          if (time < g.delay || g.hidden || g.pop) continue;
+          if (g.mi >= 0 && mask[g.mi]) continue;
+          if (passes === 2 && g.back !== (pass === 0)) continue;
+          const col = g.back ? ROLE.lo : g.hot > 0.3 ? g.hotCol : g.col;
+          this._blit(g.ch, col, RU ? g.x + scene.rx(g.row, g.x) : g.x, g.y, g.s);
+        }
+      }
+
+      // each ornament hangs from a thin line with a small cap (thin flat lines, with a little clear space around them)
+      if (scene.orn.length) {
+        const OR = this.C.ornament, w = Math.max(1, Math.round(dpr)), cream = U.rgbToHex(this.cur.pal[ROLE.mid]);
+        const top = OR.radius * L.cellH * dpr, hang = OR.hanger * L.cellH * dpr, capH = L.cellH * dpr * 0.9, capW = L.cellW * dpr * 0.55;
+        for (const pass of [0, 1]) {
+          for (const o of scene.orn) {
+            const g0 = o.glyphs[0];
+            if (!g0 || time < g0.delay) continue;
+            const s = Math.max(0.01, g0.s), x = Math.round((scene.px(o.c) + (g0.x - g0.hx) + o.dx) * dpr) + 0.5, y = (scene.py(o.r) + (g0.y - g0.hy)) * dpr;
+            const yb = y - top * s - 1, yc = yb - capH * s, yt = yc - hang * s;
+            ctx.beginPath();
+            ctx.moveTo(x, yt); ctx.lineTo(x, yc);
+            ctx.moveTo(x - capW * 0.35, yc); ctx.lineTo(x - capW, yb); ctx.lineTo(x + capW, yb); ctx.lineTo(x + capW * 0.35, yc); ctx.closePath();
+            if (pass === 0) { ctx.lineWidth = w + 4; ctx.strokeStyle = bgHex; ctx.fillStyle = bgHex; ctx.fill(); ctx.stroke(); }
+            else { ctx.lineWidth = w; ctx.strokeStyle = cream; ctx.stroke(); }
+          }
+        }
+      }
+
+      // after Replay the old lights stay with the letters they hang on: they turn and grow with the tree, then melt away
+      if (scene.ghost) this._drawGhost(scene, time);
+
+      // the star and the ornaments' 0s and 1s on top
+      for (const g of scene.starGlyphs) {
+        if (time < g.delay) continue;
+        this._blit(g.ch, g.hot > 0.3 ? g.hotCol : g.col, g.x + sdx, g.y, g.s);
+      }
+      if (scene.orn.length) {
+        for (const o of scene.orn) {
+          for (const g of o.glyphs) {
+            if (time < g.delay) continue;
+            this._blit(g.ch, g.hot > 0.3 ? g.hotCol : g.col, g.x + o.dx, g.y, g.s);
+          }
+        }
+      }
+
+      // the little stars that fly out of the tree (flat four-pointed shapes that shrink away)
+      if (scene.stars.length) {
+        for (const colRole of [ROLE.hotA, ROLE.hi]) {
+          ctx.fillStyle = U.rgbToHex(this.cur.pal[colRole]);
+          ctx.beginPath();
+          let any = false;
+          for (const st of scene.stars) {
+            if (st.col !== colRole) continue;
+            const k = st.life / st.max, r0 = st.size * dpr * (k < 0.6 ? 1 : 1 - (k - 0.6) / 0.4), r1 = r0 * 0.3;
+            if (r0 < 0.6) continue;
+            const x = st.x * dpr, y = st.y * dpr;
+            for (let i = 0; i < 8; i++) {
+              const a = (i * Math.PI) / 4 - Math.PI / 2, rad = i % 2 === 0 ? r0 : r1;
+              if (i === 0) ctx.moveTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad); else ctx.lineTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+            }
+            ctx.closePath(); any = true;
+          }
+          if (any) ctx.fill();
+        }
+      }
+    }
+  }
+
+  Renderer.prototype._drawGhost = function (scene, time) {
+    const ctx = this.ctx, L = scene.layout, dpr = this.dpr, LT = this.C.lights, pal = this.cur.pal;
+    const base = Math.max(2, Math.round(L.cellH * dpr * 0.08));
+    // where a point of the old strand is now: it rides on the letter nearest to it
+    const place = (p) => {
+      const x = L.cx + p.u * L.cellH, y = L.top0 + p.v * L.cellH, row = scene.rowOf(y), r = row - L.B0;
+      if (r < 0 || r >= L.rows) return null;
+      const k = scene.ext[r].k, c = U.clamp(Math.round((x - L.cx) / L.cellW), -k, k), g = scene.cells.get(scene.key(row, c));
+      if (!g || time < g.delay || g.done) return null;
+      const t = U.clamp((time - g.delay) / g.dur, 0, 1), fade = 1 - U.smooth(t);
+      return { x: x + (g.x - g.hx), y: y + (g.y - g.hy), k: fade * (g.back ? 0.6 : 1) * Math.min(1, g.s) };
+    };
+    ctx.lineCap = 'round'; ctx.strokeStyle = U.rgbToHex(pal[ROLE.lo]);
+    for (const sg of scene.ghost.segs) {
+      let prev = null;
+      for (const p of sg.pts) {
+        const q = place(p);
+        if (q && q.k > 0.05 && prev) {
+          ctx.lineWidth = base * Math.min(q.k, prev.k);
+          ctx.beginPath(); ctx.moveTo(prev.x * dpr, prev.y * dpr); ctx.lineTo(q.x * dpr, q.y * dpr); ctx.stroke();
+        }
+        prev = q && q.k > 0.05 ? q : null;
+      }
+    }
+    for (const col of [ROLE.hotA, ROLE.hi, ROLE.mid]) {
+      ctx.fillStyle = U.rgbToHex(pal[col]); ctx.beginPath();
+      for (const sg of scene.ghost.segs) for (const b of sg.bulbs) {
+        if (b.col !== col) continue;
+        const q = place(b);
+        if (!q || q.k < 0.05) continue;
+        const rad = LT.bulbRadius * L.cellH * dpr * q.k;
+        ctx.moveTo(q.x * dpr + rad, q.y * dpr); ctx.arc(q.x * dpr, q.y * dpr, rad, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
+  };
+
+  X.Renderer = Renderer;
+})();
+
+</script>
+<script>
+/* Input: pointer hover, dragging ornaments, and the bottom bar (Lights, Colour, Replay). */
+(function () {
+  'use strict';
+  const X = window.XMAS;
+
+  X.createPointer = () => ({ x: -9999, y: -9999, vx: 0, vy: 0, active: false, down: false, type: 'mouse', lastT: 0 });
+
+  X.Interaction = {
+    init(app) {
+      const { canvas, pointer: p, C } = app;
+
+      /* ---- idle fade of the controls ---- */
+      let idleTimer = 0;
+      const wake = () => {
+        document.body.classList.remove('idle');
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => document.body.classList.add('idle'), C.ui.idleSeconds * 1000);
+      };
+      wake();
+
+      const local = (e) => {
+        const r = canvas.getBoundingClientRect();
+        return [e.clientX - r.left, e.clientY - r.top];
+      };
+
+      let drag = null, lastTap = { o: null, t: 0 };
+      const hitOrn = (x, y) => app.scene.hitOrnament(x, y);
+
+      canvas.addEventListener('pointermove', (e) => {
+        const [x, y] = local(e);
+        const now = performance.now();
+        const type = e.pointerType === 'mouse' ? 'mouse' : 'touch';
+        if (drag) {
+          app.scene.dragTo(drag.o, x, y);
+          if (Math.hypot(x - drag.x0, y - drag.y0) > 5) drag.moved = true;
+          wake();
+          return;
+        }
+        const dt = Math.max(1, now - p.lastT) / 1000;
+        if (p.active && p.lastT) {
+          const nvx = (x - p.x) / dt, nvy = (y - p.y) / dt;
+          p.vx = p.vx * 0.6 + nvx * 0.4;
+          p.vy = p.vy * 0.6 + nvy * 0.4;
+          const sp = Math.hypot(p.vx, p.vy);
+          if (sp > 3000) { p.vx *= 3000 / sp; p.vy *= 3000 / sp; }
+        } else { p.vx = 0; p.vy = 0; }
+        p.x = x; p.y = y; p.lastT = now; p.type = type;
+        p.active = type === 'mouse' || p.down;
+        if (type === 'mouse') canvas.style.cursor = hitOrn(x, y) ? 'grab' : 'default';
+        wake();
+      });
+      canvas.addEventListener('pointerdown', (e) => {
+        const [x, y] = local(e);
+        p.type = e.pointerType === 'mouse' ? 'mouse' : 'touch';
+        p.x = x; p.y = y; p.vx = 0; p.vy = 0; p.lastT = performance.now();
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+        const o = hitOrn(x, y);
+        if (o) {                      // grab an ornament
+          drag = { o, x0: x, y0: y, moved: false };
+          p.active = false; p.down = false;
+          app.scene.beginDrag(o, x, y);
+          canvas.style.cursor = 'grabbing';
+        } else { p.down = true; p.active = true; }
+        wake();
+      });
+      const release = (e) => {
+        if (drag) {
+          const [x, y] = local(e);
+          const { o, moved } = drag;
+          app.scene.drop(o, x, y);
+          const now = performance.now();
+          if (!moved) {               // a double click / double tap on an ornament removes it
+            if (lastTap.o === o && now - lastTap.t < 380) { app.scene.removeOrnament(o); lastTap = { o: null, t: 0 }; }
+            else lastTap = { o, t: now };
+          } else lastTap = { o: null, t: 0 };
+          drag = null;
+          canvas.style.cursor = 'default';
+        }
+        p.down = false;
+        if (p.type === 'touch') p.active = false;
+        try { canvas.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+      };
+      canvas.addEventListener('pointerup', release);
+      canvas.addEventListener('pointercancel', release);
+      canvas.addEventListener('pointerleave', () => { if (!p.down && !drag) p.active = false; });
+
+      /* ---- the bar: Lights, Colour, Replay ---- */
+      document.getElementById('btnLights').addEventListener('click', () => app.toggleLights());
+      document.getElementById('btnColour').addEventListener('click', () => app.nextColour());
+      document.getElementById('btnReplay').addEventListener('click', () => app.replay());
+      window.addEventListener('keydown', (e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const k = e.key.toLowerCase();
+        if (k === 'r') app.replay();
+        else if (k === 'l') app.toggleLights();
+        else if (k === 'c') app.nextColour();
+        else return;
+        wake();
+      });
+      document.getElementById('controls').addEventListener('pointerenter', wake);
+      document.getElementById('controls').addEventListener('focusin', wake);
+
+      // fade the hint
+      setTimeout(() => document.body.classList.add('hint-off'), C.ui.hintSeconds * 1000);
+    },
+  };
+})();
+
+</script>
+<script>
+/* Main: wires scene + renderer + input together and runs the loop. */
+(function () {
+  'use strict';
+  const X = window.XMAS, C = X.CONFIG, U = X.utils;
+  const canvas = document.getElementById('stage');
+
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const S = clone(C.defaults);
+
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const scene = new X.Scene(C);
+  const renderer = new X.Renderer(canvas, C, S);
+  const pointer = X.createPointer();
+
+  let W = 0, H = 0, seed = (Math.random() * 1e9) | 0;
+  const dprNow = () => Math.max(1, Math.min(window.devicePixelRatio || 1, C.performance.dprMax));
+
+  function rebuild(intro) {
+    W = window.innerWidth; H = window.innerHeight;
+    const dpr = dprNow();
+    scene.build(W, H, seed, S, { intro: intro && !reduceMotion, dpr });
+    renderer.setChars(scene.chars);
+    renderer.resize(W, H, dpr, scene.layout);
+  }
+
+  // solid UI colors follow the tree colors
+  function paintUi() {
+    const st = document.documentElement.style, c = S.colors;
+    st.setProperty('--bg', c.bg);
+    st.setProperty('--ui', c.hi);
+    st.setProperty('--ui-dim', c.lo);
+    const dot = document.querySelector('#btnColour .dot');
+    if (dot) dot.style.background = c.bg;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', c.bg);
+  }
+
+  let colourIdx = 0;
+  const app = {
+    canvas, scene, renderer, pointer, C, S,
+    replay() { scene.reset(); },
+    toggleLights() {
+      scene.setLights(!scene.lightsOn);
+      const b = document.getElementById('btnLights');
+      if (b) b.setAttribute('aria-pressed', String(scene.lightsOn));
+      const hint = document.getElementById('hint');
+      if (hint && scene.lightsOn) {
+        hint.firstElementChild.textContent = 'Move your cursor over the tree to draw string lights';
+        hint.lastElementChild.textContent = 'Drag your finger over the tree to draw string lights';
+        document.body.classList.remove('hint-off');
+        clearTimeout(app._hintT);
+        app._hintT = setTimeout(() => document.body.classList.add('hint-off'), 5000);
+      }
+    },
+    addOrnament() {
+      const ok = scene.addOrnament();
+      const hint = document.getElementById('hint');
+      if (hint) {
+        hint.firstElementChild.textContent = ok ? 'Drag an ornament to move it \u00b7 double-click to remove' : 'No room left on the tree';
+        hint.lastElementChild.textContent = ok ? 'Drag to move \u00b7 double-tap to remove' : 'No room left on the tree';
+        document.body.classList.remove('hint-off');
+        clearTimeout(app._hintT);
+        app._hintT = setTimeout(() => document.body.classList.add('hint-off'), 5000);
+      }
+    },
+    nextColour() {
+      const keys = Object.keys(C.presets);
+      colourIdx = (colourIdx + 1) % keys.length;
+      Object.assign(S.colors, C.presets[keys[colourIdx]].colors);
+      renderer.setColors(S.colors, true);
+      paintUi();
+    },
+    get seed() { return seed; },
+  };
+  window.__xmas = app; // handy for the console / tests
+
+  renderer.setColors(S.colors, false);
+  paintUi();
+  rebuild(true);
+  X.Interaction.init(app);
+
+  // resize (debounced)
+  let rt = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(rt);
+    rt = setTimeout(() => {
+      if (window.innerWidth !== W || window.innerHeight !== H) rebuild(false);
+    }, 140);
+  });
+
+  // main loop
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    pointer.vx *= 0.9; pointer.vy *= 0.9;
+    scene.update(dt, pointer);
+    renderer.frame(scene, dt);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+
+</script>
 </body>
 </html>
